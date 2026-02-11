@@ -8,6 +8,7 @@
 
 #include "backend/cpu/CPURNNSequenceGRU.hpp"
 #include <math.h>
+#include <algorithm>
 #include "backend/cpu/CPUBackend.hpp"
 #include "backend/cpu/compute/ConvOpt.h"
 #include "core/TensorUtils.hpp"
@@ -98,37 +99,59 @@ ErrorCode CPURNNSequenceGRU::onResize(const std::vector<Tensor*>& inputs, const 
     MNN_ASSERT(1 + 5 * (mIsBidirectionalRNN + 1) <= inputs.size());
     auto input                 = inputs[0];
     const int inputLastDimSize = input->length(2);
+    mGroup = 1;
+    auto fwGateWeight = inputs[1];
+    if (fwGateWeight->dimensions() == 3) {
+        mGroup = fwGateWeight->length(0);
+    }
+    mGroup = std::max(mGroup, 1);
+    MNN_ASSERT(inputLastDimSize % mGroup == 0);
+    MNN_ASSERT(mNumUnits % mGroup == 0);
+    mInputPerGroup = inputLastDimSize / mGroup;
+    mUnitPerGroup = mNumUnits / mGroup;
+    if (mGroup > 1) {
+        MNN_ASSERT(fwGateWeight->length(1) == mInputPerGroup + mUnitPerGroup);
+        MNN_ASSERT(fwGateWeight->length(2) == 2 * mUnitPerGroup);
+        MNN_ASSERT(inputs[2]->length(1) == 2 * mUnitPerGroup);
+        MNN_ASSERT(inputs[3]->length(1) == mInputPerGroup + mUnitPerGroup);
+        MNN_ASSERT(inputs[3]->length(2) == mUnitPerGroup);
+        MNN_ASSERT(inputs[4]->length(1) == mUnitPerGroup);
+        MNN_ASSERT(inputs[5]->length(1) == 3 * mUnitPerGroup);
+    }
+
     mHiddenState.reset(Tensor::createDevice<float>(std::vector<int>{1, mNumUnits}));
-    mInputAndState.reset(Tensor::createDevice<float>(std::vector<int>{1, inputLastDimSize + mNumUnits + mNumUnits}));
-    mGate.reset(Tensor::createDevice<float>(std::vector<int>{1, 2 * mNumUnits}));
-    mResetHt.reset(Tensor::createDevice<float>(std::vector<int>{1, mNumUnits}));
+    mInputAndState.reset(Tensor::createDevice<float>(std::vector<int>{1, mInputPerGroup + 2 * mUnitPerGroup}));
+    mGate.reset(Tensor::createDevice<float>(std::vector<int>{1, 2 * mUnitPerGroup}));
+    mResetHt.reset(Tensor::createDevice<float>(std::vector<int>{1, mUnitPerGroup}));
 
     backend()->onAcquireBuffer(mHiddenState.get(), Backend::DYNAMIC);
     backend()->onAcquireBuffer(mInputAndState.get(), Backend::DYNAMIC);
     backend()->onAcquireBuffer(mGate.get(), Backend::DYNAMIC);
     backend()->onAcquireBuffer(mResetHt.get(), Backend::DYNAMIC);
-    mInputAndState->setLength(1, inputLastDimSize + mNumUnits);
-    auto code = mMatMulIU2U->onResize({mInputAndState.get(), inputs[1]}, {mGate.get()});
+
+    std::shared_ptr<Tensor> gateWeightTensor(Tensor::create<float>({mInputPerGroup + mUnitPerGroup, 2 * mUnitPerGroup}));
+    mInputAndState->setLength(1, mInputPerGroup + mUnitPerGroup);
+    auto code = mMatMulIU2U->onResize({mInputAndState.get(), gateWeightTensor.get()}, {mGate.get()});
     if (NO_ERROR != code) {
         return code;
     }
-    mInputAndState->setLength(1, inputLastDimSize + 2 * mNumUnits);
+    mInputAndState->setLength(1, mInputPerGroup + 2 * mUnitPerGroup);
 
     if (mlinearBeforeReset) {
-        std::shared_ptr<Tensor> rhWeight(Tensor::create<float>({mNumUnits, mNumUnits}));
+        std::shared_ptr<Tensor> rhWeight(Tensor::create<float>({mUnitPerGroup, mUnitPerGroup}));
         // unit, unit * unit -> unit
         code = mMatMulU2U->onResize({mHiddenState.get(), rhWeight.get()}, {mResetHt.get()});
         if (NO_ERROR != code) {
             return code;
         }
-        std::shared_ptr<Tensor> XtWhTensor(Tensor::create<float>({1, mNumUnits}));
-        std::shared_ptr<Tensor> inputTensor(Tensor::create<float>({1, inputLastDimSize}));
-        std::shared_ptr<Tensor> wTensor(Tensor::create<float>({inputLastDimSize, mNumUnits}));
+        std::shared_ptr<Tensor> XtWhTensor(Tensor::create<float>({1, mUnitPerGroup}));
+        std::shared_ptr<Tensor> inputTensor(Tensor::create<float>({1, mInputPerGroup}));
+        std::shared_ptr<Tensor> wTensor(Tensor::create<float>({mInputPerGroup, mUnitPerGroup}));
         code = mMatMulI2U->onResize({inputTensor.get(), wTensor.get()}, {XtWhTensor.get()});
     } else {
-        std::shared_ptr<Tensor> A(Tensor::create<float>({1, mNumUnits + inputLastDimSize}));
-        std::shared_ptr<Tensor> B(Tensor::create<float>({mNumUnits + inputLastDimSize, mNumUnits}));
-        std::shared_ptr<Tensor> C(Tensor::create<float>({1, mNumUnits}));
+        std::shared_ptr<Tensor> A(Tensor::create<float>({1, mUnitPerGroup + mInputPerGroup}));
+        std::shared_ptr<Tensor> B(Tensor::create<float>({mUnitPerGroup + mInputPerGroup, mUnitPerGroup}));
+        std::shared_ptr<Tensor> C(Tensor::create<float>({1, mUnitPerGroup}));
         code = mMatMulI2U->onResize({A.get(), B.get()}, {C.get()});
     }
     if (NO_ERROR != code) {
@@ -183,6 +206,54 @@ ErrorCode CPURNNSequenceGRU::onExecute(const std::vector<Tensor*>& inputs, const
     const int SequenceStride      = input->stride(0);
     const int inputSequenceLength = input->length(0);
     const int inputCodeLength     = input->length(2);
+    auto executeStep = [&](const uint8_t* stepInput, uint8_t* hiddenStateInput, uint8_t* hiddenStateOutput,
+                           Tensor* gateWeight, Tensor* gateBias, Tensor* candidateWeight, Tensor* candidateBias,
+                           Tensor* recurrentBias) {
+        if (mGroup <= 1) {
+            runRNNStep(stepInput, inputCodeLength, mlinearBeforeReset, hiddenStateInput, mNumUnits, gateWeight, gateBias,
+                       candidateWeight, candidateBias, recurrentBias, mInputAndState, mGate, mResetHt, hiddenStateOutput);
+            return;
+        }
+
+        const int gateWeightStride = (mInputPerGroup + mUnitPerGroup) * 2 * mUnitPerGroup;
+        const int candidateWeightStride = (mInputPerGroup + mUnitPerGroup) * mUnitPerGroup;
+        for (int g = 0; g < mGroup; ++g) {
+            Tensor groupGateWeight(gateWeight, gateWeight->getDimensionType(), false);
+            groupGateWeight.buffer().dimensions = 2;
+            groupGateWeight.setLength(0, mInputPerGroup + mUnitPerGroup);
+            groupGateWeight.setLength(1, 2 * mUnitPerGroup);
+            groupGateWeight.buffer().host = gateWeight->host<uint8_t>() + g * gateWeightStride * bytes;
+
+            Tensor groupGateBias(gateBias, gateBias->getDimensionType(), false);
+            groupGateBias.buffer().dimensions = 2;
+            groupGateBias.setLength(0, 1);
+            groupGateBias.setLength(1, 2 * mUnitPerGroup);
+            groupGateBias.buffer().host = gateBias->host<uint8_t>() + g * 2 * mUnitPerGroup * bytes;
+
+            Tensor groupCandidateWeight(candidateWeight, candidateWeight->getDimensionType(), false);
+            groupCandidateWeight.buffer().dimensions = 2;
+            groupCandidateWeight.setLength(0, mInputPerGroup + mUnitPerGroup);
+            groupCandidateWeight.setLength(1, mUnitPerGroup);
+            groupCandidateWeight.buffer().host = candidateWeight->host<uint8_t>() + g * candidateWeightStride * bytes;
+
+            Tensor groupCandidateBias(candidateBias, candidateBias->getDimensionType(), false);
+            groupCandidateBias.buffer().dimensions = 2;
+            groupCandidateBias.setLength(0, 1);
+            groupCandidateBias.setLength(1, mUnitPerGroup);
+            groupCandidateBias.buffer().host = candidateBias->host<uint8_t>() + g * mUnitPerGroup * bytes;
+
+            Tensor groupRecurrentBias(recurrentBias, recurrentBias->getDimensionType(), false);
+            groupRecurrentBias.buffer().dimensions = 2;
+            groupRecurrentBias.setLength(0, 1);
+            groupRecurrentBias.setLength(1, 3 * mUnitPerGroup);
+            groupRecurrentBias.buffer().host = recurrentBias->host<uint8_t>() + g * 3 * mUnitPerGroup * bytes;
+
+            runRNNStep(stepInput + g * mInputPerGroup * bytes, mInputPerGroup, mlinearBeforeReset,
+                       hiddenStateInput + g * mUnitPerGroup * bytes, mUnitPerGroup, &groupGateWeight, &groupGateBias,
+                       &groupCandidateWeight, &groupCandidateBias, &groupRecurrentBias, mInputAndState, mGate,
+                       mResetHt, hiddenStateOutput + g * mUnitPerGroup * bytes);
+        }
+    };
     // MNN_PRINT("inputSequenceLength:%d, batchSize:%d, inputCodeLength:%d, mNumUnits:%d, hiddenStateDataSize:%d\n", inputSequenceLength, batchSize, inputCodeLength, mNumUnits, hiddenStateDataSize);
     for (int b = 0; b < batchSize; ++b) { // swap order
         auto hiddenStateInput = hiddenStatePtr;
@@ -199,8 +270,8 @@ ErrorCode CPURNNSequenceGRU::onExecute(const std::vector<Tensor*>& inputs, const
             if (mKeepAllOutputs) {
                 hiddenStateOutput = outputPtr + (i * output->stride(0) + b * mNumUnits) * bytes;
             }
-            runRNNStep(inputPtr + inputOffset * bytes, inputCodeLength, mlinearBeforeReset, hiddenStateInput, mNumUnits, fwGateWeight, fwGateBias,
-                       fwCandidateWeight, fwCandidateBias, fwRecurrentBias, mInputAndState, mGate, mResetHt, hiddenStateOutput);
+            executeStep(inputPtr + inputOffset * bytes, hiddenStateInput, hiddenStateOutput,
+                        fwGateWeight, fwGateBias, fwCandidateWeight, fwCandidateBias, fwRecurrentBias);
 
             hiddenStateInput = hiddenStateOutput;
         }
@@ -240,8 +311,8 @@ ErrorCode CPURNNSequenceGRU::onExecute(const std::vector<Tensor*>& inputs, const
                 if (mKeepAllOutputs) {
                     hiddenStateOutput = outputBwPtr + (i * outputBw->stride(0) + (batchSize + b) * mNumUnits) * bytes;
                 }
-                runRNNStep(inputPtr + inputOffset * bytes, inputCodeLength, mlinearBeforeReset, hiddenStateInput, mNumUnits, bwGateWeight, bwGateBias,
-                           bwCandidateWeight, bwCandidateBias, bwRecurrentBias, mInputAndState, mGate, mResetHt, hiddenStateOutput);
+                executeStep(inputPtr + inputOffset * bytes, hiddenStateInput, hiddenStateOutput,
+                            bwGateWeight, bwGateBias, bwCandidateWeight, bwCandidateBias, bwRecurrentBias);
                 hiddenStateInput = hiddenStateOutput;
             }
             if ((mKeepAllOutputs && outputSize > 1) || !mKeepAllOutputs) {
