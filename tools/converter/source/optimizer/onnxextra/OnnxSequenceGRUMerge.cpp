@@ -9,6 +9,7 @@
 #include "MNN_generated.h"
 #include "OnnxExtraManager.hpp"
 #include "OnnxRNNHelper.hpp"
+#include <algorithm>
 namespace MNN {
 namespace Express {
 static VARP _SliceConst(VARP x, const std::vector<int>& starts, const std::vector<int>& sizes) {
@@ -203,6 +204,7 @@ public:
         gru->main.type  = OpParameter_RNNParam;
         gru->main.value = rnnGRUParam;
 
+        int group = 1;
         auto extra = expr->get()->main_as_Extra();
         auto attr  = extra->attr();
         if (nullptr != attr) {
@@ -215,6 +217,8 @@ public:
                     rnnGRUParam->isBidirectionalRNN = attUnit->s()->str() == "bidirectional";
                 } else if (attUnit->key()->str() == "linear_before_reset") {
                     rnnGRUParam->linearBeforeReset = static_cast<bool>(attUnit->i());
+                } else if (attUnit->key()->str() == "group") {
+                    group = std::max(1, static_cast<int>(attUnit->i()));
                 }
 
             }
@@ -235,7 +239,7 @@ public:
         bool biasValid = B_2rzh == nullptr || B_2rzh->readMap<void>() != nullptr;
         auto config = Global<modelConfig>::Get();
         if (!config->useOriginRNNImpl) {
-            if (W_zrh->readMap<void>() != nullptr && biasValid && R_zrh->readMap<void>() != nullptr) {
+            if (group <= 1 && W_zrh->readMap<void>() != nullptr && biasValid && R_zrh->readMap<void>() != nullptr) {
                 MNN_PRINT("Try to use While to compute GRU for %s, if don't want it, add --useOriginRNNImpl \n", expr->name().c_str());
                 return _turnGRU2While(gru.get(), expr);
             }
@@ -262,6 +266,24 @@ public:
         MNN_ASSERT(3 * hiddenSize == R_info->dim[1]);
         MNN_ASSERT(hiddenSize == R_info->dim[2]);
         MNN_ASSERT(rnnGRUParam->isBidirectionalRNN + 1 == W_info->dim[0]);
+        if (group > 1) {
+            if ((inputSize + hiddenSize) % group != 0 || hiddenSize % group != 0) {
+                MNN_ERROR("GRU group invalid, input+hidden=%d, hidden=%d, group=%d\n", inputSize + hiddenSize, hiddenSize, group);
+                return nullptr;
+            }
+        }
+        auto toGroupedWeight = [&](VARP weight, int col) {
+            if (group <= 1) {
+                return weight;
+            }
+            return _Reshape(weight, {group, (inputSize + hiddenSize) / group, col / group});
+        };
+        auto toGroupedBias = [&](VARP bias, int col) {
+            if (group <= 1) {
+                return bias;
+            }
+            return _Reshape(bias, {group, col / group});
+        };
 
         const int forwardParamNumber = 5;
         std::vector<VARP> gruInput(1 + forwardParamNumber * (rnnGRUParam->isBidirectionalRNN + 1));
@@ -272,25 +294,25 @@ public:
         // forward gru
         auto forward_W_R = _Squeeze(_SliceConst(W_R, {0, 0, 0}, {1, 3 * hiddenSize, inputSize + hiddenSize}), {0});
         forward_W_R = _Transpose(forward_W_R, {1, 0});
-        gruInput[1] = _SliceConst(forward_W_R, {0, 0}, {inputSize + hiddenSize , 2 * hiddenSize}); // gateWeight
-        gruInput[3] = _SliceConst(forward_W_R, {0, 2 * hiddenSize}, {inputSize + hiddenSize, hiddenSize}); // candidateWeight
+        gruInput[1] = toGroupedWeight(_SliceConst(forward_W_R, {0, 0}, {inputSize + hiddenSize , 2 * hiddenSize}), 2 * hiddenSize); // gateWeight
+        gruInput[3] = toGroupedWeight(_SliceConst(forward_W_R, {0, 2 * hiddenSize}, {inputSize + hiddenSize, hiddenSize}), hiddenSize); // candidateWeight
 
         auto forward_B = _SliceConst(B_2rzh, {0, 0}, {1, 6 * hiddenSize});
-        gruInput[2] = _SliceConst(forward_B, {0, 0}, {1, 2 * hiddenSize}); // gateBias
-        gruInput[4] = _SliceConst(forward_B, {0, 2 * hiddenSize}, {1, hiddenSize});// candidateBias
-        gruInput[5] = _SliceConst(forward_B, {0, 3 * hiddenSize}, {1, 3 * hiddenSize});// recurrentBias
+        gruInput[2] = toGroupedBias(_SliceConst(forward_B, {0, 0}, {1, 2 * hiddenSize}), 2 * hiddenSize); // gateBias
+        gruInput[4] = toGroupedBias(_SliceConst(forward_B, {0, 2 * hiddenSize}, {1, hiddenSize}), hiddenSize);// candidateBias
+        gruInput[5] = toGroupedBias(_SliceConst(forward_B, {0, 3 * hiddenSize}, {1, 3 * hiddenSize}), 3 * hiddenSize);// recurrentBias
 
 
         // backward gru
         if(rnnGRUParam->isBidirectionalRNN) {
             auto backward_W_R = _Squeeze(_SliceConst(W_R, {1, 0, 0}, {1, 3 * hiddenSize, inputSize + hiddenSize}), {0});
             backward_W_R = _Transpose(backward_W_R, {1, 0});
-            gruInput[6] = _SliceConst(backward_W_R, {0, 0}, {inputSize + hiddenSize , 2 * hiddenSize}); // backward gateWeight
-            gruInput[8] = _SliceConst(backward_W_R, {0, 2 * hiddenSize}, {inputSize + hiddenSize, hiddenSize}); //backward candidateWeight
+            gruInput[6] = toGroupedWeight(_SliceConst(backward_W_R, {0, 0}, {inputSize + hiddenSize , 2 * hiddenSize}), 2 * hiddenSize); // backward gateWeight
+            gruInput[8] = toGroupedWeight(_SliceConst(backward_W_R, {0, 2 * hiddenSize}, {inputSize + hiddenSize, hiddenSize}), hiddenSize); //backward candidateWeight
             auto backward_B = _SliceConst(B_2rzh, {1, 0}, {1, 6 * hiddenSize});
-            gruInput[7] = _SliceConst(backward_B, {0, 0}, {1, 2 * hiddenSize}); // backward gateBias
-            gruInput[9] = _SliceConst(backward_B, {0, 2 * hiddenSize}, {1, hiddenSize});// backward candidateBias
-            gruInput[10] = _SliceConst(backward_B, {0, 3 * hiddenSize}, {1, 3 * hiddenSize});// backward recurrentBias
+            gruInput[7] = toGroupedBias(_SliceConst(backward_B, {0, 0}, {1, 2 * hiddenSize}), 2 * hiddenSize); // backward gateBias
+            gruInput[9] = toGroupedBias(_SliceConst(backward_B, {0, 2 * hiddenSize}, {1, hiddenSize}), hiddenSize);// backward candidateBias
+            gruInput[10] = toGroupedBias(_SliceConst(backward_B, {0, 3 * hiddenSize}, {1, 3 * hiddenSize}), 3 * hiddenSize);// backward recurrentBias
         }
 
         // auto sequence_lens = inputs[4]; sequence_lens is ommitted at onnxConverter.cpp

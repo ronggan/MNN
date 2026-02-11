@@ -38,6 +38,9 @@ private:
     bool mIsBidirectionalRNN;
     bool mlinearBeforeReset;
     int mNumUnits;
+    int mGroup = 1;
+    int mUnitPerGroup = 0;
+    int mInputPerGroup = 0;
 
     std::shared_ptr<Tensor> mHiddenState;
     std::shared_ptr<Tensor> mInputAndState;
